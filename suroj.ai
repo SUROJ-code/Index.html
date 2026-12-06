@@ -1,0 +1,852 @@
+'use client';
+
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import {
+  PanelLeftOpen,
+  SquarePen,
+  ArrowUp,
+  Square,
+  Paperclip,
+  Mic,
+  MicOff,
+  Copy,
+  Check,
+  RotateCcw,
+  FileText,
+  X,
+  Sparkles,
+  AlertCircle,
+} from 'lucide-react';
+import { AppSettings, Attachment, Conversation, Message } from '@/types/chat';
+import { Sidebar } from './Sidebar';
+import { SettingsModal } from './SettingsModal';
+import { MarkdownRenderer } from './MarkdownRenderer';
+import { SurojLogo } from './SurojLogo';
+
+const STORAGE_CHATS_KEY = 'suroj_ai_conversations_v1';
+const STORAGE_ACTIVE_KEY = 'suroj_ai_active_id_v1';
+const STORAGE_SETTINGS_KEY = 'suroj_ai_settings_v1';
+
+const DEFAULT_SETTINGS: AppSettings = {
+  theme: 'dark',
+  language: 'English',
+  systemPrompt: '',
+  streamResponses: true,
+};
+
+const QUICK_PROMPTS = [
+  {
+    title: 'Write clean TypeScript',
+    subtitle: 'Build a debounced search hook with proper cleanup',
+  },
+  {
+    title: 'Explain system design',
+    subtitle: 'How rate limiting works with Redis token buckets',
+  },
+  {
+    title: 'Draft a professional email',
+    subtitle: 'Follow up after a product engineering interview',
+  },
+  {
+    title: 'Brainstorm startup ideas',
+    subtitle: 'Developer tools for modern AI workflows',
+  },
+];
+
+export function ChatApp() {
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [activeId, setActiveId] = useState<string | null>(null);
+  const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const [isHydrated, setIsHydrated] = useState(false);
+
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+
+  const [input, setInput] = useState('');
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
+  const [isListening, setIsListening] = useState(false);
+
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const recognitionRef = useRef<any>(null);
+
+  // Hydrate state from localStorage
+  useEffect(() => {
+    try {
+      const savedChats = localStorage.getItem(STORAGE_CHATS_KEY);
+      const savedActive = localStorage.getItem(STORAGE_ACTIVE_KEY);
+      const savedSettings = localStorage.getItem(STORAGE_SETTINGS_KEY);
+
+      if (savedChats) {
+        const parsed: Conversation[] = JSON.parse(savedChats);
+        setConversations(parsed);
+        if (savedActive && parsed.some((c) => c.id === savedActive)) {
+          setActiveId(savedActive);
+        }
+      }
+      if (savedSettings) {
+        setSettings({ ...DEFAULT_SETTINGS, ...JSON.parse(savedSettings) });
+      }
+      if (window.innerWidth < 768) {
+        setSidebarOpen(false);
+      }
+    } catch (err) {
+      console.error('Failed to hydrate Suroj AI state:', err);
+    } finally {
+      setIsHydrated(true);
+    }
+  }, []);
+
+  // Persist conversations
+  useEffect(() => {
+    if (!isHydrated) return;
+    localStorage.setItem(STORAGE_CHATS_KEY, JSON.stringify(conversations));
+  }, [conversations, isHydrated]);
+
+  // Persist active chat ID
+  useEffect(() => {
+    if (!isHydrated) return;
+    if (activeId) {
+      localStorage.setItem(STORAGE_ACTIVE_KEY, activeId);
+    } else {
+      localStorage.removeItem(STORAGE_ACTIVE_KEY);
+    }
+  }, [activeId, isHydrated]);
+
+  // Apply and persist theme
+  useEffect(() => {
+    if (!isHydrated) return;
+    localStorage.setItem(STORAGE_SETTINGS_KEY, JSON.stringify(settings));
+    const root = document.documentElement;
+    if (settings.theme === 'dark') {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+  }, [settings, isHydrated]);
+
+  // Keyboard shortcut Ctrl/Cmd + K for New Chat
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        handleNewChat();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const activeConversation =
+    conversations.find((c) => c.id === activeId) || null;
+
+  const scrollToBottom = useCallback(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, []);
+
+  useEffect(() => {
+    scrollToBottom();
+  }, [activeConversation?.messages.length, isGenerating, scrollToBottom]);
+
+  // Auto-resize textarea
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
+  }, [input]);
+
+  const handleNewChat = () => {
+    if (isGenerating) stopGenerating();
+    setActiveId(null);
+    setInput('');
+    setAttachments([]);
+    textareaRef.current?.focus();
+  };
+
+  const stopGenerating = () => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    setIsGenerating(false);
+  };
+
+  // File attachment handler
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
+
+    const newAttachments: Attachment[] = [];
+    for (const file of Array.from(files)) {
+      let textContent = '';
+      if (
+        file.type.startsWith('text/') ||
+        /\.(md|json|ts|tsx|js|jsx|py|csv|html|css)$/i.test(file.name)
+      ) {
+        textContent = (await file.text()).slice(0, 12000);
+      }
+      newAttachments.push({
+        id: crypto.randomUUID(),
+        name: file.name,
+        type: file.type || 'file',
+        size: file.size,
+        content: textContent,
+      });
+    }
+    setAttachments((prev) => [...prev, ...newAttachments]);
+    e.target.value = '';
+  };
+
+  // Web Speech API voice dictation
+  const toggleVoiceInput = () => {
+    if (isListening) {
+      recognitionRef.current?.stop();
+      setIsListening(false);
+      return;
+    }
+
+    const SpeechRecognition =
+      (window as any).SpeechRecognition ||
+      (window as any).webkitSpeechRecognition;
+
+    if (!SpeechRecognition) {
+      alert('Voice input is not supported in this browser. Try Chrome or Edge.');
+      return;
+    }
+
+    const recognition = new SpeechRecognition();
+    recognition.lang = 'en-US';
+    recognition.interimResults = true;
+    recognition.continuous = false;
+
+    recognition.onstart = () => setIsListening(true);
+    recognition.onresult = (event: any) => {
+      const transcript = Array.from(event.results)
+        .map((r: any) => r[0].transcript)
+        .join('');
+      setInput(transcript);
+    };
+    recognition.onerror = () => setIsListening(false);
+    recognition.onend = () => setIsListening(false);
+
+    recognitionRef.current = recognition;
+    recognition.start();
+  };
+
+  // Core AI streaming request
+  const streamAssistantReply = async (
+    targetConvId: string,
+    historyForApi: Message[]
+  ) => {
+    setIsGenerating(true);
+    const assistantMsgId = crypto.randomUUID();
+
+    // Append empty assistant message placeholder for live streaming
+    setConversations((prev) =>
+      prev.map((c) =>
+        c.id === targetConvId
+          ? {
+              ...c,
+              updatedAt: Date.now(),
+              messages: [
+                ...c.messages,
+                {
+                  id: assistantMsgId,
+                  role: 'assistant',
+                  content: '',
+                  timestamp: Date.now(),
+                },
+              ],
+            }
+          : c
+      )
+    );
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    try {
+      const apiMessages = historyForApi.map((m) => {
+        const attachmentBlock = m.attachments?.length
+          ? '\n\n' +
+            m.attachments
+              .map((a) =>
+                a.content
+                  ? `[Attached File: ${a.name}]\n\`\`\`\n${a.content}\n\`\`\``
+                  : `[Attached File: ${a.name}]`
+              )
+              .join('\n\n')
+          : '';
+        return {
+          role: m.role,
+          content: m.content + attachmentBlock,
+        };
+      });
+
+      const response = await fetch('/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          messages: apiMessages,
+          language: settings.language,
+          systemPrompt: settings.systemPrompt,
+        }),
+        signal: controller.signal,
+      });
+
+      if (!response.ok || !response.body) {
+        const errData = await response.json().catch(() => ({}));
+        throw new Error(
+          errData.error || `Request failed with status ${response.status}`
+        );
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n\n');
+        buffer = lines.pop() || '';
+
+        for (const line of lines) {
+          if (!line.startsWith('data: ')) continue;
+          const payload = line.slice(6).trim();
+          if (payload === '[DONE]') break;
+
+          const parsed = JSON.parse(payload);
+          if (parsed.error) throw new Error(parsed.error);
+
+          if (parsed.content) {
+            setConversations((prev) =>
+              prev.map((c) =>
+                c.id === targetConvId
+                  ? {
+                      ...c,
+                      updatedAt: Date.now(),
+                      messages: c.messages.map((m) =>
+                        m.id === assistantMsgId
+                          ? { ...m, content: m.content + parsed.content }
+                          : m
+                      ),
+                    }
+                  : c
+              )
+            );
+          }
+        }
+      }
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        // User intentionally stopped generation
+      } else {
+        const errorText =
+          err?.message || 'Something went wrong while contacting Suroj AI.';
+        setConversations((prev) =>
+          prev.map((c) =>
+            c.id === targetConvId
+              ? {
+                  ...c,
+                  messages: c.messages.map((m) =>
+                    m.id === assistantMsgId
+                      ? {
+                          ...m,
+                          content: m.content
+                            ? `${m.content}\n\n⚠️ ${errorText}`
+                            : errorText,
+                          isError: true,
+                        }
+                      : m
+                  ),
+                }
+              : c
+          )
+        );
+      }
+    } finally {
+      setIsGenerating(false);
+      abortControllerRef.current = null;
+    }
+  };
+
+  const handleSendMessage = async (overrideText?: string) => {
+    const rawText = overrideText !== undefined ? overrideText : input;
+    const trimmed = rawText.trim();
+    if ((!trimmed && attachments.length === 0) || isGenerating) return;
+
+    const userMessage: Message = {
+      id: crypto.randomUUID(),
+      role: 'user',
+      content: trimmed || 'Please analyze the attached file(s).',
+      timestamp: Date.now(),
+      attachments: attachments.length > 0 ? [...attachments] : undefined,
+    };
+
+    let targetId = activeId;
+    let updatedHistory: Message[] = [];
+
+    if (!targetId) {
+      const newId = crypto.randomUUID();
+      const autoTitle =
+        userMessage.content.slice(0, 42) +
+        (userMessage.content.length > 42 ? '...' : '');
+      const newConv: Conversation = {
+        id: newId,
+        title: autoTitle,
+        messages: [userMessage],
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      setConversations((prev) => [newConv, ...prev]);
+      setActiveId(newId);
+      targetId = newId;
+      updatedHistory = [userMessage];
+    } else {
+      const existing = conversations.find((c) => c.id === targetId);
+      updatedHistory = [...(existing?.messages || []), userMessage];
+      setConversations((prev) =>
+        prev.map((c) =>
+          c.id === targetId
+            ? {
+                ...c,
+                messages: updatedHistory,
+                updatedAt: Date.now(),
+              }
+            : c
+        )
+      );
+    }
+
+    setInput('');
+    setAttachments([]);
+    await streamAssistantReply(targetId, updatedHistory);
+  };
+
+  const handleRegenerate = async () => {
+    if (!activeConversation || isGenerating) return;
+    const msgs = [...activeConversation.messages];
+    if (msgs.length === 0) return;
+
+    // Remove trailing assistant message if present
+    if (msgs[msgs.length - 1].role === 'assistant') {
+      msgs.pop();
+    }
+    if (msgs.length === 0) return;
+
+    setConversations((prev) =>
+      prev.map((c) =>
+        c.id === activeConversation.id ? { ...c, messages: msgs } : c
+      )
+    );
+
+    await streamAssistantReply(activeConversation.id, msgs);
+  };
+
+  const handleCopyMessage = async (id: string, text: string) => {
+    await navigator.clipboard.writeText(text);
+    setCopiedMsgId(id);
+    setTimeout(() => setCopiedMsgId(null), 2000);
+  };
+
+  const handleRenameChat = (id: string, newTitle: string) => {
+    setConversations((prev) =>
+      prev.map((c) => (c.id === id ? { ...c, title: newTitle } : c))
+    );
+  };
+
+  const handleDeleteChat = (id: string) => {
+    setConversations((prev) => prev.filter((c) => c.id !== id));
+    if (activeId === id) {
+      setActiveId(null);
+    }
+  };
+
+  const handleClearAllConversations = () => {
+    if (isGenerating) stopGenerating();
+    setConversations([]);
+    setActiveId(null);
+    localStorage.removeItem(STORAGE_CHATS_KEY);
+    localStorage.removeItem(STORAGE_ACTIVE_KEY);
+  };
+
+  if (!isHydrated) {
+    return (
+      <div className="flex h-screen items-center justify-center bg-[#212121] text-zinc-300">
+        <div className="flex items-center gap-3">
+          <SurojLogo size={32} />
+          <span className="text-base font-semibold tracking-tight">
+            Suroj AI
+          </span>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex h-dvh w-full overflow-hidden bg-white dark:bg-[#212121] text-zinc-900 dark:text-zinc-100 transition-colors">
+      {/* Collapsible Sidebar */}
+      <Sidebar
+        isOpen={sidebarOpen}
+        onCloseMobile={() => setSidebarOpen(false)}
+        onToggleDesktop={() => setSidebarOpen((prev) => !prev)}
+        conversations={conversations}
+        activeId={activeId}
+        onSelectChat={(id) => {
+          if (isGenerating) stopGenerating();
+          setActiveId(id);
+        }}
+        onNewChat={handleNewChat}
+        onRenameChat={handleRenameChat}
+        onDeleteChat={handleDeleteChat}
+        onOpenSettings={() => setSettingsOpen(true)}
+      />
+
+      {/* Main Chat Area */}
+      <div className="flex flex-1 flex-col min-w-0 h-full relative">
+        {/* Top Header */}
+        <header className="sticky top-0 z-20 flex h-14 items-center justify-between px-4 bg-white/85 dark:bg-[#212121]/85 backdrop-blur-md">
+          <div className="flex items-center gap-2">
+            {!sidebarOpen && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setSidebarOpen(true)}
+                  title="Open sidebar"
+                  className="rounded-lg p-2 text-zinc-500 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-white transition-colors"
+                >
+                  <PanelLeftOpen className="h-5 w-5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={handleNewChat}
+                  title="New chat"
+                  className="rounded-lg p-2 text-zinc-500 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-white transition-colors"
+                >
+                  <SquarePen className="h-5 w-5" />
+                </button>
+              </>
+            )}
+
+            {/* Required Top-Left App Name */}
+            <div className="flex items-center gap-2 px-1.5 py-1 rounded-xl">
+              <SurojLogo size={24} className="md:hidden" />
+              <span className="text-base font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
+                Suroj AI
+              </span>
+              <span className="hidden sm:inline-flex items-center rounded-md bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                1.4
+              </span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {activeConversation && (
+              <span className="hidden md:inline-block max-w-xs truncate text-xs text-zinc-500">
+                {activeConversation.title}
+              </span>
+            )}
+          </div>
+        </header>
+
+        {/* Scrollable Conversation or Welcome View */}
+        <main className="flex-1 overflow-y-auto">
+          {!activeConversation || activeConversation.messages.length === 0 ? (
+            /* Welcome Screen */
+            <div className="mx-auto flex h-full max-w-3xl flex-col items-center justify-center px-4 pb-10 text-center">
+              <div className="mb-5 rounded-2xl p-3 bg-emerald-500/10 border border-emerald-500/20 shadow-sm">
+                <SurojLogo size={42} />
+              </div>
+
+              <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
+                What can I help you with?
+              </h1>
+              <p className="mt-2 max-w-md text-sm text-zinc-500 dark:text-zinc-400">
+                Ask Suroj AI anything—from writing production code and debugging
+                systems to drafting documents and brainstorming ideas.
+              </p>
+
+              {/* Suggested Prompts Grid */}
+              <div className="mt-8 grid w-full grid-cols-1 sm:grid-cols-2 gap-3 text-left">
+                {QUICK_PROMPTS.map((item) => (
+                  <button
+                    key={item.title}
+                    type="button"
+                    onClick={() =>
+                      handleSendMessage(`${item.title}: ${item.subtitle}`)
+                    }
+                    className="group rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/50 p-4 hover:border-emerald-500/40 hover:bg-zinc-100/80 dark:hover:bg-zinc-800/70 transition-all"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="text-sm font-medium text-zinc-800 dark:text-zinc-200 group-hover:text-emerald-600 dark:group-hover:text-emerald-400 transition-colors">
+                        {item.title}
+                      </span>
+                      <Sparkles className="h-3.5 w-3.5 text-zinc-400 group-hover:text-emerald-500 transition-colors" />
+                    </div>
+                    <p className="mt-1 text-xs text-zinc-500 line-clamp-1">
+                      {item.subtitle}
+                    </p>
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : (
+            /* Conversation Thread */
+            <div className="mx-auto w-full max-w-3xl px-4 py-6 space-y-6">
+              {activeConversation.messages.map((msg, idx) => {
+                const isUser = msg.role === 'user';
+                const isLastAssistant =
+                  !isUser && idx === activeConversation.messages.length - 1;
+                const isStreamingThis = isLastAssistant && isGenerating;
+
+                return (
+                  <div
+                    key={msg.id}
+                    className={`flex gap-3.5 ${
+                      isUser ? 'justify-end' : 'justify-start'
+                    }`}
+                  >
+                    {!isUser && (
+                      <div className="mt-1 shrink-0">
+                        <SurojLogo size={30} />
+                      </div>
+                    )}
+
+                    <div
+                      className={`min-w-0 ${
+                        isUser
+                          ? 'max-w-[85%] sm:max-w-[75%] rounded-3xl bg-zinc-100 dark:bg-[#2f2f2f] px-5 py-3.5 text-zinc-900 dark:text-zinc-100 shadow-2xs'
+                          : 'flex-1 text-zinc-900 dark:text-zinc-100'
+                      }`}
+                    >
+                      {/* Attachments Pills */}
+                      {msg.attachments && msg.attachments.length > 0 && (
+                        <div className="mb-2.5 flex flex-wrap gap-2">
+                          {msg.attachments.map((att) => (
+                            <span
+                              key={att.id}
+                              className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-800 px-2.5 py-1 text-xs font-medium"
+                            >
+                              <FileText className="h-3.5 w-3.5 text-emerald-500" />
+                              {att.name}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      {isUser ? (
+                        <p className="whitespace-pre-wrap text-[15px] leading-relaxed">
+                          {msg.content}
+                        </p>
+                      ) : (
+                        <div>
+                          {msg.isError && (
+                            <div className="mb-2 inline-flex items-center gap-1.5 rounded-lg bg-red-500/10 px-2.5 py-1 text-xs font-medium text-red-500">
+                              <AlertCircle className="h-3.5 w-3.5" />
+                              Response Error
+                            </div>
+                          )}
+
+                          {msg.content ? (
+                            <MarkdownRenderer content={msg.content} />
+                          ) : (
+                            /* Smooth Typing Dots Animation */
+                            <div className="flex items-center gap-1.5 py-3">
+                              <span className="h-2 w-2 rounded-full bg-emerald-500 animate-bounce [animation-delay:-0.3s]" />
+                              <span className="h-2 w-2 rounded-full bg-emerald-500 animate-bounce [animation-delay:-0.15s]" />
+                              <span className="h-2 w-2 rounded-full bg-emerald-500 animate-bounce" />
+                            </div>
+                          )}
+
+                          {/* Blinking Cursor while streaming */}
+                          {isStreamingThis && msg.content && (
+                            <span className="inline-block h-4 w-1.5 ml-1 align-middle bg-emerald-500 animate-pulse" />
+                          )}
+
+                          {/* Assistant Message Action Bar */}
+                          {!isStreamingThis && msg.content && (
+                            <div className="mt-2 flex items-center gap-1 text-zinc-400">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleCopyMessage(msg.id, msg.content)
+                                }
+                                title="Copy response"
+                                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors"
+                              >
+                                {copiedMsgId === msg.id ? (
+                                  <>
+                                    <Check className="h-3.5 w-3.5 text-emerald-500" />
+                                    <span className="text-emerald-500">
+                                      Copied
+                                    </span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="h-3.5 w-3.5" />
+                                    <span>Copy</span>
+                                  </>
+                                )}
+                              </button>
+
+                              {isLastAssistant && (
+                                <button
+                                  type="button"
+                                  onClick={handleRegenerate}
+                                  title="Regenerate response"
+                                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors"
+                                >
+                                  <RotateCcw className="h-3.5 w-3.5" />
+                                  <span>Regenerate</span>
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+              <div ref={messagesEndRef} />
+            </div>
+          )}
+        </main>
+
+        {/* Centered Chat Input Composer */}
+        <footer className="px-4 pb-4 pt-2 bg-white dark:bg-[#212121]">
+          <div className="mx-auto w-full max-w-3xl">
+            <div className="rounded-3xl border border-zinc-200 dark:border-zinc-700/80 bg-zinc-50 dark:bg-[#2f2f2f] p-2.5 shadow-lg shadow-black/5 focus-within:border-zinc-400 dark:focus-within:border-zinc-500 transition-colors">
+              {/* Staged Attachments Preview */}
+              {attachments.length > 0 && (
+                <div className="mb-2 flex flex-wrap gap-2 px-2 pt-1">
+                  {attachments.map((att) => (
+                    <div
+                      key={att.id}
+                      className="flex items-center gap-2 rounded-xl border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-800 px-3 py-1.5 text-xs"
+                    >
+                      <FileText className="h-3.5 w-3.5 text-emerald-500" />
+                      <span className="max-w-[160px] truncate font-medium">
+                        {att.name}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setAttachments((prev) =>
+                            prev.filter((a) => a.id !== att.id)
+                          )
+                        }
+                        className="text-zinc-400 hover:text-red-500"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <textarea
+                ref={textareaRef}
+                rows={1}
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    handleSendMessage();
+                  }
+                }}
+                placeholder="Message Suroj AI"
+                className="max-h-48 w-full resize-none bg-transparent px-3 py-1.5 text-[15px] text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
+              />
+
+              {/* Bottom Controls Row */}
+              <div className="mt-1 flex items-center justify-between px-1">
+                <div className="flex items-center gap-1">
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    multiple
+                    onChange={handleFileUpload}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    title="Attach files"
+                    className="rounded-full p-2 text-zinc-500 hover:bg-zinc-200/70 dark:text-zinc-400 dark:hover:bg-zinc-700/70 hover:text-zinc-900 dark:hover:text-white transition-colors"
+                  >
+                    <Paperclip className="h-4 w-4" />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={toggleVoiceInput}
+                    title={isListening ? 'Stop voice input' : 'Voice input'}
+                    className={`rounded-full p-2 transition-colors ${
+                      isListening
+                        ? 'bg-red-500/15 text-red-500 animate-pulse'
+                        : 'text-zinc-500 hover:bg-zinc-200/70 dark:text-zinc-400 dark:hover:bg-zinc-700/70 hover:text-zinc-900 dark:hover:text-white'
+                    }`}
+                  >
+                    {isListening ? (
+                      <MicOff className="h-4 w-4" />
+                    ) : (
+                      <Mic className="h-4 w-4" />
+                    )}
+                  </button>
+                </div>
+
+                {isGenerating ? (
+                  <button
+                    type="button"
+                    onClick={stopGenerating}
+                    title="Stop generating"
+                    className="inline-flex items-center gap-1.5 rounded-full bg-zinc-900 dark:bg-white px-3.5 py-2 text-xs font-semibold text-white dark:text-zinc-900 hover:opacity-90 transition-opacity"
+                  >
+                    <Square className="h-3.5 w-3.5 fill-current" />
+                    <span>Stop</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => handleSendMessage()}
+                    disabled={!input.trim() && attachments.length === 0}
+                    title="Send message"
+                    className="flex h-9 w-9 items-center justify-center rounded-full bg-zinc-900 dark:bg-white text-white dark:text-zinc-900 disabled:opacity-30 hover:opacity-90 transition-all"
+                  >
+                    <ArrowUp className="h-4 w-4 stroke-[2.5]" />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <p className="mt-2 text-center text-[11px] text-zinc-500">
+              Suroj AI can make mistakes. Verify critical code and facts.
+            </p>
+          </div>
+        </footer>
+      </div>
+
+      {/* Settings Modal */}
+      <SettingsModal
+        isOpen={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        settings={settings}
+        onUpdateSettings={(partial) =>
+          setSettings((prev) => ({ ...prev, ...partial }))
+        }
+        onClearAllConversations={handleClearAllConversations}
+        conversationCount={conversations.length}
+      />
+    </div>
+  );
+}
